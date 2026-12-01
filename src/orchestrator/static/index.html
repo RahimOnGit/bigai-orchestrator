@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orchestrator</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8;
+    --surface: #ffffff;
+    --ink: #1b2130;
+    --muted: #5d6677;
+    --line: #d5d9e2;
+    --accent: #23408e;
+    --accent-ink: #ffffff;
+    --ok: #1d7a4a;
+    --wait: #23408e;
+    --attention: #9a5b00;
+    --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151c;
+      --surface: #1a1f2a;
+      --ink: #e8ebf2;
+      --muted: #9aa3b5;
+      --line: #2e3646;
+      --accent: #8fa8ff;
+      --accent-ink: #10162a;
+      --ok: #5fcf92;
+      --wait: #8fa8ff;
+      --attention: #f0b252;
+      --bad: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); color: var(--ink); }
+  body {
+    margin: 0;
+    padding: 2rem 1rem 4rem;
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 46rem; margin: 0 auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 1.25rem; letter-spacing: -0.01em; }
+
+  /* The status strip is the one distinctive element: its left edge carries the state. */
+  #status {
+    display: flex; gap: 1rem; align-items: flex-start; justify-content: space-between;
+    padding: .85rem 1rem; margin-bottom: 1.5rem;
+    background: var(--surface); border: 1px solid var(--line);
+    border-left: .4rem solid var(--muted); border-radius: .25rem;
+  }
+  #status[data-state="ready"], #status[data-state="busy"] { border-left-color: var(--ok); }
+  #status[data-state="starting"] { border-left-color: var(--wait); }
+  #status[data-state="needs_login"] { border-left-color: var(--attention); }
+  #status[data-state="error"] { border-left-color: var(--bad); }
+  #status-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #note { margin: .35rem 0 0; color: var(--muted); font-size: .9rem; }
+  #note:empty { display: none; }
+
+  label { display: block; font-weight: 600; margin-bottom: .4rem; }
+  textarea {
+    width: 100%; min-height: 8rem; resize: vertical; padding: .75rem;
+    font: inherit; color: inherit; background: var(--surface);
+    border: 1px solid var(--line); border-radius: .25rem;
+  }
+  .row { display: flex; gap: .75rem; align-items: center; margin-top: .75rem; }
+  .hint { color: var(--muted); font-size: .85rem; }
+  button {
+    font: inherit; font-weight: 600; padding: .55rem 1.1rem; cursor: pointer;
+    color: var(--accent-ink); background: var(--accent);
+    border: 1px solid var(--accent); border-radius: .25rem;
+  }
+  button.secondary { color: var(--ink); background: transparent; border-color: var(--line); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+
+  #output { margin-top: 1.75rem; }
+  #progress { color: var(--muted); }
+  #error {
+    margin: 0; padding: .85rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere;
+    color: var(--bad); background: var(--surface);
+    border: 1px solid var(--bad); border-radius: .25rem;
+  }
+  #answer {
+    margin: 0; padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere;
+    max-width: 75ch; background: var(--surface);
+    border: 1px solid var(--line); border-radius: .25rem;
+  }
+  #answer-title { font-weight: 600; margin: 0 0 .4rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ask ChatGPT through the browser</h1>
+
+  <section id="status" data-state="starting" aria-live="polite">
+    <div>
+      <p id="status-text">Connecting to the app…</p>
+      <p id="note"></p>
+    </div>
+    <button id="retry" class="secondary" type="button" hidden>Retry</button>
+  </section>
+
+  <form id="form">
+    <label for="question">Question</label>
+    <textarea id="question" required maxlength="8000" placeholder="Type your question"></textarea>
+    <div class="row">
+      <button id="ask" type="submit" disabled>Ask</button>
+      <span class="hint">Ctrl/⌘ + Enter also sends. Answers appear as plain text.</span>
+    </div>
+  </form>
+
+  <section id="output" aria-live="polite">
+    <p id="progress" hidden></p>
+    <pre id="error" hidden></pre>
+    <div id="answer-box" hidden>
+      <p id="answer-title">Answer</p>
+      <pre id="answer"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let lastStatus = null;
+  let jobId = null;
+  let jobStartedAt = 0;
+
+  // All dynamic text goes through textContent: answers come from a web page and
+  // must never be interpreted as HTML.
+  async function api(path, options) {
+    const res = await fetch(path, options);
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-JSON error body */ }
+    if (!res.ok) {
+      const err = new Error((data && data.error) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+  const postJson = (path, body) => api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+
+  function renderStatus(s) {
+    lastStatus = s;
+    $("status").dataset.state = s.status;
+    let text = s.message;
+    if (s.pending > 1) text += ` (${s.pending} questions in the queue)`;
+    $("status-text").textContent = text;
+    $("note").textContent = s.note || "";
+    $("retry").hidden = !(s.status === "needs_login" || s.status === "error");
+    updateControls();
+  }
+
+  function updateControls() {
+    const usable = lastStatus && (lastStatus.status === "ready" || lastStatus.status === "busy");
+    $("ask").disabled = !usable || jobId !== null;
+  }
+
+  async function refreshStatus() {
+    try {
+      renderStatus(await api("/api/status"));
+    } catch (err) {
+      renderStatus({ status: "error", message: `Cannot reach the app server (${err.message}). Is it still running?`, note: "", pending: 0 });
+    }
+  }
+
+  function clearOutput() {
+    $("progress").hidden = true;
+    $("error").hidden = true;
+    $("answer-box").hidden = true;
+  }
+  function showProgress(text) {
+    $("progress").textContent = text;
+    $("progress").hidden = false;
+  }
+  function showError(text) {
+    $("progress").hidden = true;
+    $("error").textContent = text;
+    $("error").hidden = false;
+  }
+  function showAnswer(text) {
+    $("progress").hidden = true;
+    $("answer").textContent = text;
+    $("answer-box").hidden = false;
+  }
+  function finishJob() {
+    jobId = null;
+    updateControls();
+    refreshStatus();
+  }
+
+  async function pollJob() {
+    if (!jobId) return;
+    try {
+      const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (job.state === "done") { showAnswer(job.answer); finishJob(); return; }
+      if (job.state === "error") { showError(job.error); finishJob(); return; }
+      const secs = Math.round((Date.now() - jobStartedAt) / 1000);
+      showProgress(`${job.state === "queued" ? "Queued" : "Waiting for ChatGPT"}… ${secs}s`);
+    } catch (err) {
+      if (err.status === 404) {
+        showError("The app no longer knows this question (it may have restarted). Ask again.");
+        finishJob();
+        return;
+      }
+      showProgress(`Lost contact with the app (${err.message}). Trying again…`);
+    }
+    setTimeout(pollJob, 1000);
+  }
+
+  $("form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const question = $("question").value.trim();
+    if (!question || jobId !== null) return;
+    clearOutput();
+    $("ask").disabled = true;
+    try {
+      const job = await postJson("/api/ask", { question });
+      jobId = job.id;
+      jobStartedAt = Date.now();
+      showProgress("Queued… 0s");
+      pollJob();
+    } catch (err) {
+      showError(err.message);
+      updateControls();
+      refreshStatus();
+    }
+  });
+
+  $("question").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      $("form").requestSubmit();
+    }
+  });
+
+  $("retry").addEventListener("click", async () => {
+    $("retry").disabled = true;
+    try {
+      await postJson("/api/retry");
+    } catch (err) {
+      showError(err.message);
+    }
+    $("retry").disabled = false;
+    refreshStatus();
+  });
+
+  refreshStatus();
+  setInterval(refreshStatus, 1500);
+</script>
+</body>
+</html>

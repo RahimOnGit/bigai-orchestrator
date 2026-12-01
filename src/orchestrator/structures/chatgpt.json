@@ -1,0 +1,26 @@
+{
+  "name": "chatgpt",
+  "url": "https://chatgpt.com",
+  "selectors": {
+    "prompt_input": [
+      "div.ProseMirror[contenteditable=\"true\"]",
+      "#prompt-textarea",
+      "textarea"
+    ],
+    "send_button_candidates": [
+      "button[aria-label=\"Send\"]",
+      "button[aria-label=\"Send prompt\"]",
+      "button[type=\"submit\"]"
+    ],
+    "response": "[data-dil-response]",
+    "guest_response": "[data-message-role]",
+    "response_id_attr": "data-dil-message-id",
+    "stop_button": "button[aria-label=\"Stop\"]"
+  },
+  "timeouts": {
+    "send_button": 10,
+    "new_response": 60,
+    "generation": 300,
+    "stable_text": 3
+  }
+}

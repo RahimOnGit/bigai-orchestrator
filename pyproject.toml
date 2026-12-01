@@ -1,0 +1,20 @@
+[project]
+name = "orchestrator"
+version = "0.1.0"
+requires-python = ">=3.10" #its 3.14
+dependencies = [
+    "playwright>=1.48",
+    "python-dotenv>=1.0",
+    "ollama>=0.4",           # or llama-cpp-python or ...im gonna use groq model later
+]
+
+# NEW: test tooling only. The web app itself adds no runtime dependencies.
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+# CHANGED: added static/*.html so the UI page ships with the package
+orchestrator = ["structures/*.json", "static/*.html"]
