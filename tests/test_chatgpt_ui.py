@@ -1,5 +1,6 @@
 from orchestrator import cli
 from orchestrator.cli import composer_ready, wait_for_state
+from orchestrator import provider as provider_module
 from orchestrator.provider import Provider, find_visible_locator
 
 
@@ -68,12 +69,60 @@ def test_provider_fills_visible_prompt_input():
     assert prompt.value == "Reply with exactly: PYTHON_OK"
 
 
+def test_wait_new_response_uses_live_dil_response_marker():
+    response = FakeLocator(visible=True)
+    page = FakePage({"[data-dil-response]": response})
+    provider = Provider(
+        page,
+        {
+            "url": "https://chatgpt.com",
+            "selectors": {"response": "[data-dil-response]"},
+            "timeouts": {"new_response": 1},
+        },
+    )
+
+    provider._wait_new_response(previous_count=0)
+
+
 def test_find_visible_locator_skips_hidden_candidate():
     hidden = FakeLocator(exists=True)
     visible = FakeLocator(visible=True)
     page = FakePage({"old-selector": hidden, "new-selector": visible})
 
     assert find_visible_locator(page, ["old-selector", "new-selector"]) is visible
+
+
+def test_stable_text_waits_until_generation_indicator_is_hidden(monkeypatch):
+    class FakeClock:
+        now = 0.0
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+    monkeypatch.setattr(provider_module.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(provider_module.time, "sleep", clock.sleep)
+
+    stop = FakeLocator(visible=True)
+    stop.is_visible = lambda timeout=None: clock.now < 4
+    page = FakePage({"stop": stop})
+    provider = Provider(
+        page,
+        {
+            "url": "https://chatgpt.com",
+            "selectors": {"stop_button": ["stop"]},
+            "timeouts": {},
+        },
+    )
+
+    answer = provider._wait_stable_text(
+        lambda: "partial answer",
+        stable_s=1,
+        timeout_s=20,
+    )
+
+    assert answer == "partial answer"
+    assert clock.now >= 9
 
 
 def test_main_fails_and_cleans_up_when_composer_is_missing(monkeypatch):

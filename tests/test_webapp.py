@@ -172,19 +172,56 @@ def test_login_required_mid_session(make_worker):
     wait_until(lambda: status_of(worker) == "needs_login")
 
 
-def test_closed_browser_window_leads_to_error_then_reopen(make_worker):
+def test_closed_browser_window_leads_to_error_then_reopen(make_worker, capsys):
     backend = FakeBackend(die_on_ask=True, ask_error=RuntimeError("Target closed"))
     worker = make_worker(backend)
     wait_until(lambda: status_of(worker) == "ready")
     job = worker.submit("q")
     wait_until(lambda: worker.get_job(job["id"])["state"] == "error")
     wait_until(lambda: status_of(worker) == "error")
+    stderr = capsys.readouterr().err
+    assert "Browser went away during the question" in stderr
+    assert "Traceback" not in stderr
 
     backend.die_on_ask = False
     backend.ask_error = None
     assert worker.retry() is True
     wait_until(lambda: status_of(worker) == "ready")
     assert backend.open_calls == 2
+
+
+def test_reopens_browser_closed_between_questions(make_worker):
+    backend = FakeBackend(answer="again")
+    worker = make_worker(backend)
+    wait_until(lambda: status_of(worker) == "ready")
+    first = worker.submit("one")
+    wait_until(lambda: worker.get_job(first["id"])["state"] == "done")
+    wait_until(lambda: status_of(worker) == "ready")
+
+    backend.alive = False  # the user closed the Chromium window
+    second = worker.submit("two")
+    done = wait_until(lambda: (j := worker.get_job(second["id"]))["state"] == "done" and j)
+    assert done["answer"] == "again"
+    assert backend.open_calls == 2  # reopened before the question was sent
+    assert backend.questions == ["one", "two"]
+
+
+def test_fresh_browser_reopens_between_questions(make_worker):
+    backend = FakeBackend(answer="again")
+    worker = make_worker(backend, fresh_browser=True)
+    wait_until(lambda: status_of(worker) == "ready")
+
+    first = worker.submit("one")
+    wait_until(lambda: worker.get_job(first["id"])["state"] == "done")
+    wait_until(lambda: status_of(worker) == "ready")
+
+    second = worker.submit("two")
+    result = wait_until(
+        lambda: (job := worker.get_job(second["id"]))["state"] == "done" and job
+    )
+    assert result["answer"] == "again"
+    assert backend.open_calls == 2
+    assert backend.questions == ["one", "two"]
 
 
 def test_questions_are_serialised_on_one_dedicated_thread(make_worker):

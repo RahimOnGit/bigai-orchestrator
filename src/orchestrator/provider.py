@@ -19,13 +19,6 @@ class Provider:
         self.t = structure["timeouts"]
 
     # ---- internals ----
-    def _response_ids(self) -> set[str]:
-        ids = self.page.locator(self.s["response"]).evaluate_all(
-            "(els, attr) => els.map(e => e.getAttribute(attr)).filter(Boolean)",
-            self.s["response_id_attr"],
-        )
-        return set(ids)
-
     def _type(self, text: str):
         inp = find_visible_locator(self.page, self.s["prompt_input"])
         if inp is None:
@@ -40,49 +33,75 @@ class Provider:
             return
         self.page.keyboard.press("Enter")  # hard-wired fallback
 
-    def _wait_new_response(self, before: set[str]) -> str:
-        deadline = time.time() + self.t["new_response"]
-        while time.time() < deadline:
-            for rid in self._response_ids():
-                if rid not in before:
-                    return rid
+    def _wait_new_response(self, previous_count: int) -> None:
+        responses = self.page.locator(self.s["response"])
+        deadline = time.monotonic() + self.t["new_response"]
+        while time.monotonic() < deadline:
+            current_count = responses.count()
+            if current_count > previous_count:
+                return
             time.sleep(0.4)
-        raise TimeoutError("New response container never appeared")
+        raise TimeoutError(
+            "No new assistant response matched "
+            f"{self.s['response']!r} within {self.t['new_response']}s "
+            f"(found {responses.count()}, previously {previous_count})."
+        )
 
-    def _wait_done(self):
-        stop = self.page.locator(self.s["stop_button"]).first
-        try:
-            stop.wait_for(state="visible", timeout=2_000)
-        except PlaywrightTimeoutError:
+    def _is_generating(self) -> bool:
+        stop_selectors = self.s["stop_button"]
+        if isinstance(stop_selectors, str):
+            stop_selectors = [stop_selectors]
+        return find_visible_locator(self.page, stop_selectors) is not None
+
+    def _wait_done(self) -> None:
+        stop_selectors = self.s["stop_button"]
+        if isinstance(stop_selectors, str):
+            stop_selectors = [stop_selectors]
+        stop = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            stop = find_visible_locator(self.page, stop_selectors)
+            if stop is not None:
+                break
+            time.sleep(0.2)
+
+        if stop is None:
             return
-        stop.wait_for(state="hidden", timeout=self.t["generation"] * 1000)
+
+        try:
+            stop.wait_for(state="hidden", timeout=self.t["generation"] * 1000)
+        except PlaywrightTimeoutError:
+            raise TimeoutError("ChatGPT did not finish generating before the timeout")
 
     def _wait_stable_text(self, get_text, stable_s: float, timeout_s: float) -> str:
-        deadline = time.time() + timeout_s
+        deadline = time.monotonic() + timeout_s
+        stable_s = max(stable_s, 5)
         last = None
         stable_since = None
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             cur = get_text()
             if cur and cur == last:
-                if stable_since is None:
-                    stable_since = time.time()
-                elif time.time() - stable_since >= stable_s:
+                if self._is_generating():
+                    stable_since = None
+                elif stable_since is None:
+                    stable_since = time.monotonic()
+                elif time.monotonic() - stable_since >= stable_s:
                     return cur
             else:
                 stable_since = None
                 last = cur
-            time.sleep(1.0)
+            time.sleep(0.5)
         raise TimeoutError("Text never stabilized")
 
     # ---- public ----
     def ask(self, question: str) -> str:
-        before = self._response_ids()
+        previous_count = self.page.locator(self.s["response"]).count()
         self._type(question)
         self._submit()
-        rid = self._wait_new_response(before)
+        self._wait_new_response(previous_count)
         self._wait_done()
 
-        loc = self.page.locator(f'[data-message-id="{rid}"]').first
+        loc = self.page.locator(self.s["response"]).last
         return self._wait_stable_text(
             lambda: loc.inner_text(),
             stable_s=self.t["stable_text"],

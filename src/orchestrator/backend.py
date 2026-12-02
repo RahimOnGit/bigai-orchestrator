@@ -8,6 +8,8 @@ treated as guest mode (Provider.ask_guest), anything else uses Provider.ask.
 """
 from __future__ import annotations
 
+import sys
+
 from .browser import launch_persistent
 from .cli import composer_kind, load_structure, login_wall, wait_for_state
 from .provider import Provider
@@ -19,6 +21,14 @@ GUEST_LOGIN_NOTE = (
     "A “Log in” button is visible, so ChatGPT may be running as a guest. "
     "Guest mode can be limited; log in in the browser window if you want your account."
 )
+
+
+def _teardown_note(action: str, error: Exception) -> None:
+    print(
+        f"Note: {action} failed ({type(error).__name__}: {error}); "
+        "the browser or Playwright driver may already be closed.",
+        file=sys.stderr,
+    )
 
 
 class PlaywrightBackend:
@@ -42,10 +52,28 @@ class PlaywrightBackend:
             raise
 
     def is_alive(self) -> bool:
-        if self._page is None:
+        return self._ensure_page()
+
+    def _ensure_page(self) -> bool:
+        """True if a usable tab exists; recovers when only the tab was closed.
+
+        If the original tab was closed (by you, or by ChatGPT) but the browser is
+        still running, switch to another open tab or open a new one. If the whole
+        browser is gone this returns False and the worker reopens it.
+        """
+        if self._ctx is None or self._page is None:
             return False
         try:
-            return not self._page.is_closed()
+            if not self._page.is_closed():
+                return True
+            open_pages = [p for p in self._ctx.pages if not p.is_closed()]
+            if open_pages:
+                self._page = open_pages[-1]
+            else:
+                self._page = self._ctx.new_page()
+                self._page.goto(self._structure["url"], wait_until="domcontentloaded")
+            self._page.bring_to_front()
+            return True
         except Exception:
             return False
 
@@ -60,6 +88,8 @@ class PlaywrightBackend:
         return CheckResult("unknown", detail=self._diagnostics())
 
     def ask(self, question: str) -> str:
+        if not self._ensure_page():
+            raise RuntimeError("The ChatGPT browser window was closed.")
         page = self._page
         kind = composer_kind(page, self._selectors)
         if kind is None:
@@ -85,12 +115,16 @@ class PlaywrightBackend:
     def close(self) -> None:
         ctx, pw = self._ctx, self._pw
         self._ctx = self._pw = self._page = None
-        try:
-            if ctx is not None:
+        if ctx is not None:
+            try:
                 ctx.close()
-        finally:
-            if pw is not None:
+            except Exception as exc:
+                _teardown_note("Closing the browser context", exc)
+        if pw is not None:
+            try:
                 pw.stop()
+            except Exception as exc:
+                _teardown_note("Stopping Playwright", exc)
 
     def _diagnostics(self) -> str:
         page = self._page

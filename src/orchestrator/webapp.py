@@ -157,11 +157,16 @@ def create_server(worker: BrowserWorker, port: int = DEFAULT_PORT, host: str = H
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local web UI for the ChatGPT browser orchestrator.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port on {HOST} (default {DEFAULT_PORT})")
+    parser.add_argument(
+        "--fresh-browser",
+        action="store_true",
+        help="reopen Chromium before each question after the first",
+    )
     args = parser.parse_args(argv)
 
     from .backend import PlaywrightBackend  # imported late: pulls in Playwright
 
-    worker = BrowserWorker(PlaywrightBackend)
+    worker = BrowserWorker(PlaywrightBackend, fresh_browser=args.fresh_browser)
     try:
         server = create_server(worker, args.port)  # bind before launching the browser
     except OSError as exc:

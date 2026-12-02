@@ -11,6 +11,7 @@ tests plug in a fake backend.
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -89,11 +90,14 @@ class BrowserWorker:
         backend_factory: Callable[[], Backend],
         max_pending: int = 5,
         keep_jobs: int = 50,
+        fresh_browser: bool = False,
     ):
         self._backend_factory = backend_factory
         self._backend: Backend | None = None
         self._max_pending = max_pending
         self._keep_jobs = keep_jobs
+        self._fresh_browser = fresh_browser
+        self._browser_used = False
 
         self._commands: queue.Queue[tuple[str, Job | None]] = queue.Queue()
         self._lock = threading.Lock()  # guards everything below
@@ -187,6 +191,7 @@ class BrowserWorker:
                 self._shutdown_backend()
                 backend = self._backend_factory()
                 self._backend = backend
+                self._browser_used = False
                 backend.open()
             assert self._backend is not None
             result = self._backend.check()
@@ -207,6 +212,18 @@ class BrowserWorker:
             )
 
     def _run_job(self, job: Job) -> None:
+        # If the browser window was closed since the last question, reopen it
+        # *before* sending anything, so a question is never half-sent.
+        with self._lock:
+            was_ready = self._status == READY
+        reopen = was_ready and (
+            not self._backend_alive()
+            or (self._fresh_browser and self._browser_used)
+        )
+        if reopen:
+            self._shutdown_backend()
+            self._connect()  # ends in READY, NEEDS_LOGIN or ERROR
+
         with self._lock:
             runnable = self._status == READY
             reason = self._message
@@ -223,15 +240,23 @@ class BrowserWorker:
         try:
             if self._backend is None:
                 raise RuntimeError("Browser backend is not open.")
+            self._browser_used = True
             answer = self._backend.ask(job.question)
         except NeedsLoginError as exc:
             self._finish_job(job, error=str(exc))
             self._set_status(NEEDS_LOGIN, LOGIN_MESSAGE)
             return
         except Exception as exc:
-            traceback.print_exc()  # full detail stays in the terminal too
+            backend_alive = self._backend_alive()
+            if backend_alive:
+                traceback.print_exc()
+            else:
+                print(
+                    f"Browser went away during the question: {_describe(exc)}",
+                    file=sys.stderr,
+                )
             self._finish_job(job, error=_describe(exc))
-            if self._backend_alive():
+            if backend_alive:
                 self._set_status(READY, "Ready.")
             else:
                 self._set_status(

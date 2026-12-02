@@ -8,6 +8,35 @@ from orchestrator import backend as backend_module
 from orchestrator.worker import NeedsLoginError
 
 
+class FakeTab:
+    def __init__(self, closed=False):
+        self.closed = closed
+        self.visited = []
+        self.fronted = False
+
+    def is_closed(self):
+        return self.closed
+
+    def goto(self, url, **kwargs):
+        self.visited.append(url)
+
+    def bring_to_front(self):
+        self.fronted = True
+
+
+class FakeCtx:
+    def __init__(self, pages, new_page_error=None):
+        self.pages = pages
+        self.new_page_error = new_page_error
+
+    def new_page(self):
+        if self.new_page_error:
+            raise self.new_page_error
+        tab = FakeTab()
+        self.pages.append(tab)
+        return tab
+
+
 class FakeProvider:
     calls = []
 
@@ -29,7 +58,8 @@ def backend(monkeypatch):
     FakeProvider.guest_answer = "guest answer"
     monkeypatch.setattr(backend_module, "Provider", FakeProvider)
     b = backend_module.PlaywrightBackend()  # only reads chatgpt.json
-    b._page = object()
+    b._page = FakeTab()
+    b._ctx = FakeCtx([b._page])
     return b
 
 
@@ -65,3 +95,51 @@ def test_missing_composer_without_login_wall_is_a_plain_error(backend, monkeypat
     monkeypatch.setattr(backend_module, "login_wall", lambda page: False)
     with pytest.raises(RuntimeError, match="composer was not found"):
         backend.ask("q")
+
+
+# ---- tab / browser recovery ----
+def test_closed_tab_switches_to_another_open_tab(backend):
+    dead, alive = FakeTab(closed=True), FakeTab()
+    backend._page = dead
+    backend._ctx = FakeCtx([dead, alive])
+    assert backend.is_alive() is True
+    assert backend._page is alive
+
+
+def test_closed_only_tab_opens_a_new_one(backend):
+    dead = FakeTab(closed=True)
+    backend._page = dead
+    backend._ctx = FakeCtx([dead])
+    assert backend.is_alive() is True
+    assert backend._page is not dead
+    assert backend._page.visited == [backend._structure["url"]]
+
+
+def test_dead_browser_is_reported_not_alive(backend):
+    dead = FakeTab(closed=True)
+    backend._page = dead
+    backend._ctx = FakeCtx([dead], new_page_error=RuntimeError("browser closed"))
+    assert backend.is_alive() is False
+    with pytest.raises(RuntimeError, match="was closed"):
+        backend.ask("q")
+
+
+def test_close_reports_plain_teardown_errors_and_continues(backend, capsys):
+    class DeadCtx:
+        def close(self):
+            raise Exception("driver connection closed")
+
+    class Pw:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+            raise Exception("driver connection closed")
+
+    pw = Pw()
+    backend._ctx, backend._pw = DeadCtx(), pw
+    backend.close()
+    assert pw.stopped is True
+    output = capsys.readouterr().err
+    assert "Closing the browser context failed" in output
+    assert "Stopping Playwright failed" in output
